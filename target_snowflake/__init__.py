@@ -105,6 +105,7 @@ def persist_lines(config, lines, table_cache=None, file_format_type: FileFormatT
     state = None
     flushed_state = None
     schemas = {}
+    schema_hashes = {}  # Track schema hashes for change detection
     key_properties = {}
     validators = {}
     records_to_load = {}
@@ -229,11 +230,28 @@ def persist_lines(config, lines, table_cache=None, file_format_type: FileFormatT
             stream = o['stream']
             new_schema = stream_utils.float_to_decimal(o['schema'])
 
+            # Calculate schema hash for change detection
+            import hashlib
+            new_schema_str = json.dumps(new_schema, sort_keys=True)
+            new_schema_hash = hashlib.md5(new_schema_str.encode()).hexdigest()
+
+            # Check if schema has changed
+            schema_changed = (
+                stream not in schemas or 
+                schemas[stream] != new_schema or
+                schema_hashes.get(stream) != new_schema_hash
+            )
+
             # Update and flush only if the the schema is new or different than
             # the previously used version of the schema
-            if stream not in schemas or schemas[stream] != new_schema:
+            if schema_changed:
+                if stream in schemas:
+                    LOGGER.info(f"Schema evolution detected for stream {stream}")
+                else:
+                    LOGGER.info(f"New schema received for stream {stream}")
 
                 schemas[stream] = new_schema
+                schema_hashes[stream] = new_schema_hash
                 validators[stream] = Draft7Validator(schemas[stream], format_checker=FormatChecker())
 
                 # flush records from previous stream SCHEMA

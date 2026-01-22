@@ -3,8 +3,10 @@ import sys
 import snowflake.connector
 import re
 import time
+import hashlib
+from datetime import datetime
 
-from typing import List, Dict, Union, Tuple, Set
+from typing import List, Dict, Union, Tuple, Set, Optional
 from singer import get_logger
 from target_snowflake import flattening
 from target_snowflake import stream_utils
@@ -779,19 +781,106 @@ class DbSync:
         """Refreshes the internal table cache"""
         self.table_cache = self.get_table_columns([self.schema_name])
 
+    def get_schema_hash(self, schema_dict):
+        """Generate a hash for the schema to detect changes"""
+        schema_str = json.dumps(schema_dict, sort_keys=True)
+        return hashlib.md5(schema_str.encode()).hexdigest()
+
+    def detect_schema_changes(self, current_schema, previous_schema_hash=None):
+        """Detect if schema has changed and what type of changes occurred"""
+        current_hash = self.get_schema_hash(current_schema)
+        
+        if previous_schema_hash is None or previous_schema_hash != current_hash:
+            return {
+                'has_changes': True,
+                'schema_hash': current_hash,
+                'change_type': 'schema_evolved'
+            }
+        
+        return {
+            'has_changes': False,
+            'schema_hash': current_hash,
+            'change_type': 'no_change'
+        }
+
+    def analyze_column_changes(self, new_flatten_schema, existing_columns_dict):
+        """Analyze what column changes are needed for schema evolution"""
+        changes = {
+            'columns_to_add': [],
+            'columns_to_modify': [],
+            'columns_to_version': [],
+            'requires_cache_refresh': False
+        }
+        
+        for column_name, schema_props in new_flatten_schema.items():
+            column_name_upper = column_name.upper()
+            new_column_type = column_type(schema_props).upper()
+            
+            if column_name_upper not in existing_columns_dict:
+                # New column to add
+                changes['columns_to_add'].append({
+                    'name': column_name,
+                    'clause': column_clause(column_name, schema_props)
+                })
+                changes['requires_cache_refresh'] = True
+                
+            else:
+                # Check if existing column type needs to change
+                existing_type = existing_columns_dict[column_name_upper]['DATA_TYPE'].upper()
+                if existing_type not in ['VARCHAR', 'TEXT'] and new_column_type == 'VARCHAR':
+                    # Column type change needed - version the old column and add new one
+                    changes['columns_to_version'].append({
+                        'name': column_name,
+                        'safe_name': safe_column_name(column_name),
+                        'new_clause': column_clause(column_name, schema_props),
+                        'old_type': existing_type,
+                        'new_type': new_column_type
+                    })
+                    changes['requires_cache_refresh'] = True
+        
+        return changes
+
+    def execute_schema_evolution(self, column_changes, stream):
+        """Execute the schema evolution changes"""
+        evolution_stats = {
+            'added_columns': 0,
+            'versioned_columns': 0,
+            'modified_columns': 0
+        }
+        
+        # Add new columns
+        for column_info in column_changes['columns_to_add']:
+            self.logger.info(f"Adding new column: {column_info['name']}")
+            self.add_column(column_info['clause'], stream)
+            evolution_stats['added_columns'] += 1
+        
+        # Version and recreate columns that changed type
+        for column_info in column_changes['columns_to_version']:
+            self.logger.info(f"Versioning column {column_info['name']} from {column_info['old_type']} to {column_info['new_type']}")
+            self.version_column(column_info['safe_name'], stream)
+            self.add_column(column_info['new_clause'], stream)
+            evolution_stats['versioned_columns'] += 1
+        
+        # Refresh cache if needed
+        if column_changes['requires_cache_refresh'] and self.table_cache:
+            self.logger.info("Refreshing table cache after schema evolution")
+            self.refresh_table_cache()
+        
+        return evolution_stats
+
     def update_columns(self):
-        """Adds required but not existing columns the target table according to the schema"""
+        """Adds required but not existing columns the target table according to the schema with enhanced evolution"""
         stream_schema_message = self.stream_schema_message
         stream = stream_schema_message["stream"]
         table_name = self.table_name(stream, False, True)
-        all_table_columns = []
-
+        
+        # Get current table columns
         if self.table_cache:
             all_table_columns = self.table_cache
         else:
             all_table_columns = self.get_table_columns(table_schemas=[self.schema_name])
 
-        # Find the specific table
+        # Find the specific table columns
         columns = list(
             filter(
                 lambda x: x["SCHEMA_NAME"] == self.schema_name.upper()
@@ -801,32 +890,24 @@ class DbSync:
         )
 
         columns_dict = {column["COLUMN_NAME"].upper(): column for column in columns}
-
-        columns_to_add = [
-            column_clause(name, properties_schema)
-            for (name, properties_schema) in self.flatten_schema.items()
-            if name.upper() not in columns_dict
-        ]
-
-        for column in columns_to_add:
-            self.add_column(column, stream)
-
-        columns_to_replace = [
-            (safe_column_name(name), column_clause(name, properties_schema))
-            for (name, properties_schema) in self.flatten_schema.items()
-            if name.upper() in columns_dict
-            and columns_dict[name.upper()]["DATA_TYPE"].upper() not in ["VARCHAR", "TEXT"]
-            # Since we're converting everything to VARCHAR, replace any column that isn't already VARCHAR or TEXT
-        ]
-
-        for column_name, column in columns_to_replace:
-            # self.drop_column(column_name, stream)
-            self.version_column(column_name, stream)
-            self.add_column(column, stream)
-
-        # Refresh table cache if required
-        if self.table_cache and (columns_to_add or columns_to_replace):
-            self.table_cache = self.get_table_columns(table_schemas=[self.schema_name])
+        
+        # Analyze what changes are needed using enhanced schema evolution
+        column_changes = self.analyze_column_changes(self.flatten_schema, columns_dict)
+        
+        # Log schema evolution details
+        if column_changes['columns_to_add'] or column_changes['columns_to_version']:
+            self.logger.info(f"Schema evolution detected for table {table_name}:")
+            self.logger.info(f"  - Columns to add: {len(column_changes['columns_to_add'])}")
+            self.logger.info(f"  - Columns to version: {len(column_changes['columns_to_version'])}")
+        
+        # Execute the schema evolution
+        evolution_stats = self.execute_schema_evolution(column_changes, stream)
+        
+        # Log evolution results
+        if evolution_stats['added_columns'] > 0 or evolution_stats['versioned_columns'] > 0:
+            self.logger.info(f"Schema evolution completed for {table_name}: "
+                           f"added {evolution_stats['added_columns']} columns, "
+                           f"versioned {evolution_stats['versioned_columns']} columns")
 
     def drop_column(self, column_name, stream):
         """Drops column from an existing table"""
@@ -888,11 +969,25 @@ class DbSync:
 
             # Refresh columns cache if required
             if self.table_cache:
-                self.table_cache = self.get_table_columns(
-                    table_schemas=[self.schema_name]
-                )
+                self.refresh_table_cache()
         else:
-            self.logger.info("Table %s exists", table_name_with_schema)
+            # Table exists, check for schema evolution
+            self.logger.info("Table %s exists, checking for schema evolution...", table_name_with_schema)
+            
+            # Get current schema hash if available
+            current_schema = {
+                'properties': stream_schema_message.get('schema', {}).get('properties', {}),
+                'key_properties': stream_schema_message.get('key_properties', [])
+            }
+            
+            schema_changes = self.detect_schema_changes(current_schema)
+            
+            if schema_changes['has_changes']:
+                self.logger.info(f"Schema changes detected for {table_name_with_schema}, evolving table...")
+                # Force cache refresh if schema changed
+                self.ensure_table_cache_fresh(stream, force_refresh=True)
+            
+            # Update columns with enhanced evolution logic
             self.update_columns()
 
         self._refresh_table_pks()
@@ -968,3 +1063,62 @@ class DbSync:
                 raise exc
 
         return set(col["column_name"] for col in columns)
+
+    def invalidate_table_cache_for_table(self, stream_name):
+        """Invalidate cache entries for a specific table"""
+        if not self.table_cache:
+            return
+        
+        table_name = self.table_name(stream_name, False, True)
+        
+        # Remove entries for this specific table
+        self.table_cache = [
+            cache_entry for cache_entry in self.table_cache
+            if not (
+                cache_entry["SCHEMA_NAME"] == self.schema_name.upper()
+                and f'"{cache_entry["TABLE_NAME"].upper()}"' == table_name
+            )
+        ]
+        
+        self.logger.debug(f"Invalidated cache for table {table_name}")
+
+    def get_cached_table_schema(self, stream_name) -> Optional[Dict]:
+        """Get cached schema information for a table"""
+        if not self.table_cache:
+            return None
+            
+        table_name = self.table_name(stream_name, False, True)
+        
+        # Find cached columns for this table
+        cached_columns = [
+            cache_entry for cache_entry in self.table_cache
+            if (
+                cache_entry["SCHEMA_NAME"] == self.schema_name.upper()
+                and f'"{cache_entry["TABLE_NAME"].upper()}"' == table_name
+            )
+        ]
+        
+        if cached_columns:
+            return {
+                'table_name': table_name,
+                'columns': {col["COLUMN_NAME"].upper(): col for col in cached_columns},
+                'cache_timestamp': datetime.now().isoformat()
+            }
+        
+        return None
+
+    def ensure_table_cache_fresh(self, stream_name, force_refresh=False):
+        """Ensure the table cache is fresh for the given stream"""
+        if force_refresh or not self.table_cache:
+            self.logger.info(f"Refreshing table cache for stream {stream_name}")
+            self.refresh_table_cache()
+            return True
+        
+        # Check if we have cached data for this table
+        cached_schema = self.get_cached_table_schema(stream_name)
+        if not cached_schema:
+            self.logger.info(f"No cached schema found for {stream_name}, refreshing cache")
+            self.refresh_table_cache()
+            return True
+            
+        return False
